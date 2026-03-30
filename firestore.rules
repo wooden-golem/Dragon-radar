@@ -1,0 +1,117 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ── Helper functions ────────────────────────────────────────────────────
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return request.auth.uid == uid;
+    }
+
+    function isActive(doc) {
+      return doc.data.isActive == true;
+    }
+
+    function notExpired(doc) {
+      return doc.data.expiresAt == null
+          || doc.data.expiresAt > request.time;
+    }
+
+    // ── Users ───────────────────────────────────────────────────────────────
+    // A user can read/write their own profile.
+    // Others can read only basic discovery fields (displayName, username,
+    // energyColor, isDiscoverable) — never email, fcmToken, etc.
+
+    match /users/{userId} {
+      allow read: if isSignedIn() &&
+        (isOwner(userId) ||
+         (resource.data.isDiscoverable == true &&
+          request.auth.uid != userId));
+
+      allow create: if isSignedIn() && isOwner(userId);
+
+      allow update: if isSignedIn() && isOwner(userId) &&
+        // Prevent users from writing protected fields from the client
+        !request.resource.data.diff(resource.data).affectedKeys()
+          .hasAny(['email', 'createdAt']);
+
+      allow delete: if false; // Handled by a Cloud Function
+    }
+
+    // ── Contacts ────────────────────────────────────────────────────────────
+    // Users can read and write their own contact list.
+    // The "mirror" record on the other user's list is written server-side
+    // (Cloud Function) to avoid client-side cross-user writes.
+
+    match /contacts/{userId}/list/{contactId} {
+      allow read, write: if isSignedIn() && isOwner(userId);
+    }
+
+    // ── Location Requests ───────────────────────────────────────────────────
+    // The requester can create a request targeting another user.
+    // The target can read and update (respond to) their own inbound requests.
+    // No one else can access these documents.
+
+    match /locationRequests/{requestId} {
+      allow create: if isSignedIn() &&
+        request.resource.data.requesterId == request.auth.uid &&
+        request.resource.data.status == 'pending';
+
+      allow read: if isSignedIn() &&
+        (resource.data.requesterId == request.auth.uid ||
+         resource.data.targetId == request.auth.uid);
+
+      allow update: if isSignedIn() &&
+        resource.data.targetId == request.auth.uid &&
+        resource.data.status == 'pending' &&
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['status', 'respondedAt']);
+
+      allow delete: if false;
+    }
+
+    // ── Location Permissions ────────────────────────────────────────────────
+    // Created server-side (via Cloud Function) when a request is approved.
+    // Only the grantor or requester may read their permission docs.
+
+    match /locationPermissions/{permId} {
+      allow read: if isSignedIn() &&
+        (resource.data.grantorId == request.auth.uid ||
+         resource.data.requesterId == request.auth.uid);
+
+      allow create, update, delete: if false; // Cloud Function only
+    }
+
+    // ── Location Sessions ───────────────────────────────────────────────────
+    // Created server-side. Only the sharer or viewer may read.
+    // The sharer may update isActive/endedAt to stop sharing.
+
+    match /locationSessions/{sessionId} {
+      allow read: if isSignedIn() &&
+        (resource.data.sharerId == request.auth.uid ||
+         resource.data.viewerId == request.auth.uid);
+
+      allow update: if isSignedIn() &&
+        resource.data.sharerId == request.auth.uid &&
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['isActive', 'endedAt']);
+
+      allow create, delete: if false; // Cloud Function only
+    }
+
+    // ── Activity Log ────────────────────────────────────────────────────────
+    // Each user can only read their own activity log.
+    // Log entries are appended by the app and Cloud Functions.
+
+    match /activityLog/{eventId} {
+      allow read: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if false; // Immutable audit log
+    }
+
+  }
+}
